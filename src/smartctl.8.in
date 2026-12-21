@@ -464,6 +464,23 @@ Note: This USB bridge also supports \*(Aq\-d sat\*(Aq.
 This monitors either the first disk or the second disk if no disk is
 connected to the first port.
 .Sp
+.I usbjms561,PORT
+\- this device type is for one or two SATA disks that are behind a JMicron
+JMS561 USB to SATA (RAID) bridge, e.g. the ODROID CloudShell2.
+The parameter PORT (0 or 1) selects the disk to monitor; in RAID mode it
+selects a member disk, if the bridge firmware forwards the commands.
+The bridge sends all ATA pass-through commands to one global port, regardless
+of the LUN that receives them.
+Before each command the port is selected via a vendor diagnostic page and
+verified; afterwards the previous port is restored.
+Concurrent ATA pass-through from other programs (e.g. udev) to the same bridge
+may race with this.
+On Linux, use the SCSI generic device (/dev/sgN) of the bridge to avoid udev
+re-reading the disk identity after the device is closed.
+.br
+Note: Without this option, \*(Aq\-d sat\*(Aq reports the disk on the currently
+selected port (port 0 after power-on on the CloudShell2).
+.Sp
 .I usbcypress
 \- this device type is for ATA disks that are behind a Cypress USB to PATA
 bridge.  This will use the ATACB proprietary scsi pass through command.

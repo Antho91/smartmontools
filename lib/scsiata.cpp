@@ -115,6 +115,7 @@ public:
   enum sat_variant {
     sat_standard,
     sat_asm1352r, // ASM1352R port 0 or 1
+    sat_jms561,   // JMS561 port 0 or 1 (global pass-through port selector)
   };
 
   sat_device(smart_interface * intf, scsi_device * scsidev,
@@ -136,6 +137,10 @@ private:
   sat_scsi_mode m_mode;
   sat_variant m_variant;
   int m_port;
+  bool m_jms561_busy = false;
+
+  bool jms561_read(uint8_t & val);
+  bool jms561_write(uint8_t val);
 };
 
 
@@ -159,11 +164,62 @@ sat_device::sat_device(smart_interface * intf, scsi_device * scsidev,
   set_info().info_name = strprintf("%s [%s]", scsidev->get_info_name(),
     (variant == sat_standard ?
      (mode == sat_always ? "SAT" : mode == sat_auto ? "SCSI/SAT" : "SCSI") :
-     (port == 0 ? "ASM1352R_0" : "ASM1352R_1")                              ));
+     variant == sat_asm1352r ? (port == 0 ? "ASM1352R_0" : "ASM1352R_1") :
+                               (port == 0 ? "JMS561_0" : "JMS561_1")      ));
 }
 
 sat_device::~sat_device()
 {
+}
+
+// JMS561: ATA pass-through goes to one global port, set in diagnostic page 0x84 byte 4 (1 = port 0, 0 = port 1).
+bool sat_device::jms561_read(uint8_t & val)
+{
+  scsi_device * scsidev = get_tunnel_dev();
+  uint8_t buf[16] = {};
+  uint8_t cdb[6] = { RECEIVE_DIAGNOSTIC, 0x01 /* PCV */, 0x84, 0x00, sizeof(buf), 0x00 };
+  uint8_t sense[32] = {};
+  scsi_cmnd_io io = {};
+  io.dxfer_dir = DXFER_FROM_DEVICE;
+  io.dxfer_len = sizeof(buf);
+  io.dxferp = buf;
+  io.cmnd = cdb;
+  io.cmnd_len = sizeof(cdb);
+  io.sensep = sense;
+  io.max_sense_len = sizeof(sense);
+  io.timeout = SCSI_TIMEOUT_DEFAULT;
+  if (!scsidev->scsi_pass_through_and_check(&io, "jms561_read: RECEIVE DIAGNOSTIC: "))
+    return set_err(scsidev->get_err());
+  if (buf[0] != 0x84)
+    return set_err(ENOSYS, "JMS561 port selector (diagnostic page 0x84) not supported");
+  val = buf[4];
+  return true;
+}
+
+// Write the port selector, then read it back to verify.
+bool sat_device::jms561_write(uint8_t val)
+{
+  scsi_device * scsidev = get_tunnel_dev();
+  uint8_t param[7] = { 0x84, 0x00, 0x00, 0x03, val, 0x00, 0x00 };
+  uint8_t cdb[6] = { SEND_DIAGNOSTIC, 0x10 /* PF */, 0x00, 0x00, sizeof(param), 0x00 };
+  uint8_t sense[32] = {};
+  scsi_cmnd_io io = {};
+  io.dxfer_dir = DXFER_TO_DEVICE;
+  io.dxfer_len = sizeof(param);
+  io.dxferp = param;
+  io.cmnd = cdb;
+  io.cmnd_len = sizeof(cdb);
+  io.sensep = sense;
+  io.max_sense_len = sizeof(sense);
+  io.timeout = SCSI_TIMEOUT_DEFAULT;
+  if (!scsidev->scsi_pass_through_and_check(&io, "jms561_write: SEND DIAGNOSTIC: "))
+    return set_err(scsidev->get_err());
+  uint8_t got = 0;
+  if (!jms561_read(got))
+    return false;
+  if (got != val)
+    return set_err(EIO, "JMS561 port selector reads 0x%02x, expected 0x%02x", got, val);
+  return true;
 }
 
 // Check if the underlying SCSI device is powered down
@@ -276,6 +332,30 @@ bool sat_device::is_powered_down()
 
 bool sat_device::ata_pass_through(const ata_cmd_in & in, ata_cmd_out & out)
 {
+    if (m_variant == sat_jms561 && !m_jms561_busy) {
+      // Select the port, run the command as plain SAT, then restore the value found.
+      uint8_t old = 0, want = (m_port == 0 ? 1 : 0);
+      if (!jms561_read(old))
+        return false;
+      if (old != want && !jms561_write(want)) {
+        error_info err = get_err();
+        jms561_write(old); // best effort, the write may have half succeeded
+        return set_err(err);
+      }
+      m_jms561_busy = true;
+      bool ok = ata_pass_through(in, out);
+      m_jms561_busy = false;
+      if (old == want)
+        return ok;
+      error_info err = get_err();
+      bool restored = jms561_write(old);
+      if (!ok && !restored)
+        return set_err(err.no, "%s; JMS561 port selector NOT restored", err.msg.c_str());
+      if (!ok)
+        return set_err(err);
+      return restored;
+    }
+
     if (!ata_cmd_is_supported(in,
       ata_device::supports_data_out |
       ata_device::supports_output_regs |
@@ -1492,6 +1572,13 @@ ata_device * smart_interface::get_sat_device(const char * type, scsi_device * sc
     if (!(sscanf(type, "usbasm1352r,%u%n", &port, &n) == 1 && n == (int)strlen(type) && port <= 1))
       return set_err_np(EINVAL, "Option '-d usbasm1352r,<n>' requires <n> to be 0 or 1");
     satdev = new sat_device(this, scsidev, type, sat_device::sat_always, 0, sat_device::sat_asm1352r, port);
+  }
+
+  else if (str_starts_with(type, "usbjms561")) {
+    unsigned port = ~0; int n = -1;
+    if (!(sscanf(type, "usbjms561,%u%n", &port, &n) == 1 && n == (int)strlen(type) && port <= 1))
+      return set_err_np(EINVAL, "Option '-d usbjms561,<n>' requires <n> to be 0 or 1");
+    satdev = new sat_device(this, scsidev, type, sat_device::sat_always, 0, sat_device::sat_jms561, port);
   }
 
   else {

@@ -7,6 +7,9 @@
 
 ### What's new
 
+- USB/ATA: the new device type `-d usbjms561,N` selects the disk behind a JMicron JMS561
+USB to SATA bridge (e.g. ODROID CloudShell2) via its pass-through port selector.
+
 - `libsmartmon`: work on a smartmontools library has begun.
 Possibly reusable files have been moved from `src` to new directories `lib` and
 `include/smartmon`.
